@@ -71,6 +71,7 @@ class FindingType(str, Enum):
     THRESHOLD_SPLITTING = "threshold_splitting"
     EXTRACTION_FAILED = "extraction_failed"
     ARITHMETIC_MISMATCH = "arithmetic_mismatch"
+    UNKNOWN_VENDOR = "unknown_vendor"
 
 
 # ---------------------------------------------------------------------------
@@ -170,6 +171,7 @@ class Invoice(_Base):
     id: str
     invoice_number: str
     invoice_number_norm: Optional[str] = None  # normalized for duplicate detection
+    vendor_name: Optional[str] = None  # as printed on the invoice
     vendor_id: Optional[str] = None  # may be unknown until extraction/matching
     po_number: Optional[str] = None
     invoice_date: Optional[date] = None

@@ -101,6 +101,7 @@ CREATE TABLE IF NOT EXISTS invoices (
     id                   TEXT PRIMARY KEY,
     invoice_number       TEXT NOT NULL,
     invoice_number_norm  TEXT,
+    vendor_name          TEXT,  -- as printed on the invoice
     vendor_id            TEXT REFERENCES vendors(id),
     po_number            TEXT,
     invoice_date         TEXT,
