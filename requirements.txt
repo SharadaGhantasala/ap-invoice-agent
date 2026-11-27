@@ -1,0 +1,12 @@
+anthropic==2.14.0
+Faker==40.63.0
+fastapi==0.162.5
+httpx==0.29.0
+pdfplumber==0.11.10
+pydantic==2.14.4
+pytest==8.4.2
+python-dotenv==1.2.4
+python-multipart==0.0.32
+RapidFuzz==3.14.5
+reportlab==5.1.0
+uvicorn==0.54.0

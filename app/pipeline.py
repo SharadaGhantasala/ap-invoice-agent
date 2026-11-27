@@ -1,22 +1,43 @@
-"""Process one invoice PDF end to end: dedupe upload, extract, check, route, store.
+"""Process invoice PDFs end to end: dedupe upload, extract, check, route, store.
 
-process_invoice(pdf_path) is idempotent per file: uploading the same bytes
-again returns the invoice already stored for them.
+Two steps, so an API can hand back an id before the slow part runs:
+  1. register_invoice(pdf_path): dedupes by file SHA-256 and stores a
+     placeholder row (status "received"). Idempotent per file.
+  2. process_registered_invoice(invoice_id): extracts with Claude, then in
+     one transaction fills in the invoice, runs the rules, saves findings,
+     sets the routed status and records a decision.
+process_invoice(pdf_path) runs both.
+
+"Prior invoices" for the rules are those registered earlier (lower rowid).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
+import threading
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 from app.db import transaction
 from app.extraction import ExtractionResult, extract_invoice
-from app.models import Finding, Invoice, InvoiceLine, InvoiceStatus
+from app.models import Invoice, InvoiceLine, InvoiceStatus
 from app.rules import check_invoice, load_context, normalize_invoice_number, route
+
+log = logging.getLogger(__name__)
+
+# Invoices are processed one at a time, in upload order. Duplicate detection
+# and billed-quantity checks compare against earlier invoices, so those must be
+# fully processed (fields, lines and findings stored) before a later one is
+# checked. Without this, two uploads processed in parallel would each miss the
+# other, and a resend could slip through as a clean invoice. A lock alone gives
+# one-at-a-time but not order, so the holder first processes any earlier
+# uploads still waiting.
+_processing_lock = threading.Lock()
 
 
 def file_sha256(path: str | Path) -> str:
@@ -29,45 +50,106 @@ def file_sha256(path: str | Path) -> str:
 
 def process_invoice(pdf_path: str | Path) -> dict:
     """Returns {"invoice_id", "status", "duplicate_upload", "findings": [...]}."""
+    registered = register_invoice(pdf_path)
+    if registered["duplicate_upload"]:
+        return registered
+    return process_registered_invoice(registered["invoice_id"])
+
+
+def register_invoice(pdf_path: str | Path) -> dict:
+    """Store a placeholder invoice for this file, or return the existing one."""
     sha = file_sha256(pdf_path)
-    existing = _find_by_sha(sha)
+    existing = find_by_sha(sha)
     if existing:
         return existing
-
-    extraction = extract_invoice(pdf_path)  # slow API call: kept outside the transaction
-    invoice = _build_invoice(extraction, pdf_path, sha)
-
+    placeholder = Invoice(id=uuid.uuid4().hex, invoice_number="", source_file=str(pdf_path),
+                          file_sha256=sha)
     try:
         with transaction() as conn:
-            _insert_invoice(conn, invoice)
-
-            context = load_context(conn, invoice)
-            invoice.vendor_id = context.vendor.id if context.vendor else None
-            findings = check_invoice(invoice, context, extraction.arithmetic_problems,
-                                     extraction.extraction_failed)
-            for f in findings:
-                f.id = uuid.uuid4().hex
-            status = route(findings)
-            invoice.status = status
-
-            conn.execute("UPDATE invoices SET vendor_id = ?, status = ?, updated_at = ? WHERE id = ?",
-                         (invoice.vendor_id, status.value, invoice.updated_at.isoformat(), invoice.id))
-            for f in findings:
-                _insert_row(conn, "findings", f.model_dump(mode="json"))
-            _insert_row(conn, "decisions", {
-                "invoice_id": invoice.id,
-                "from_status": InvoiceStatus.RECEIVED.value,
-                "to_status": status.value,
-                "decided_by": "rules",
-                "rationale": "; ".join(f"{f.rule.value}: {f.message}" for f in findings) or "no findings",
-                "finding_ids_json": json.dumps([f.id for f in findings]),
-            })
+            _insert_row(conn, "invoices", placeholder.model_dump(mode="json", exclude={"lines"}))
     except sqlite3.IntegrityError:
-        # Same file stored by a concurrent upload while we were extracting.
-        existing = _find_by_sha(sha)
+        # The same file was registered by a concurrent upload.
+        existing = find_by_sha(sha)
         if existing:
             return existing
         raise
+    return {"invoice_id": placeholder.id, "status": placeholder.status.value,
+            "duplicate_upload": False, "findings": []}
+
+
+def process_registered_invoice(invoice_id: str) -> dict:
+    """Extract, check, route and store a registered invoice, after any earlier
+    uploads that are still waiting (see _processing_lock)."""
+    with _processing_lock:
+        for earlier_id in _waiting_before(invoice_id):
+            try:
+                _process_one(earlier_id)
+            except Exception:
+                log.exception("Processing invoice %s failed", earlier_id)
+        if _status_of(invoice_id) not in (None, InvoiceStatus.RECEIVED.value):
+            return _stored_result(invoice_id)  # an earlier caller already did it
+        return _process_one(invoice_id)
+
+
+def _waiting_before(invoice_id: str) -> list[str]:
+    """Ids of invoices uploaded before this one that are still unprocessed."""
+    with transaction() as conn:
+        rows = conn.execute(
+            "SELECT id FROM invoices WHERE status = ? AND rowid < "
+            "(SELECT rowid FROM invoices WHERE id = ?) ORDER BY rowid",
+            (InvoiceStatus.RECEIVED.value, invoice_id)).fetchall()
+    return [r["id"] for r in rows]
+
+
+def _status_of(invoice_id: str) -> Optional[str]:
+    with transaction() as conn:
+        row = conn.execute("SELECT status FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+    return row["status"] if row else None
+
+
+def _stored_result(invoice_id: str) -> dict:
+    with transaction() as conn:
+        status = conn.execute("SELECT status FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+        findings = conn.execute("SELECT rule, severity, message FROM findings WHERE invoice_id = ? "
+                                "ORDER BY rowid", (invoice_id,)).fetchall()
+    return {"invoice_id": invoice_id, "status": status["status"], "duplicate_upload": False,
+            "findings": [dict(f) for f in findings]}
+
+
+def _process_one(invoice_id: str) -> dict:
+    with transaction() as conn:
+        row = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+    if row is None:
+        raise KeyError(f"no invoice {invoice_id}")
+    if row["status"] != InvoiceStatus.RECEIVED.value:
+        raise ValueError(f"invoice {invoice_id} was already processed (status {row['status']})")
+
+    extraction = extract_invoice(row["source_file"])  # slow API call: outside the transaction
+    invoice = _build_invoice(extraction, row)
+
+    with transaction() as conn:
+        _update_invoice(conn, invoice)
+
+        context = load_context(conn, invoice)
+        invoice.vendor_id = context.vendor.id if context.vendor else None
+        findings = check_invoice(invoice, context, extraction.arithmetic_problems,
+                                 extraction.extraction_failed)
+        for f in findings:
+            f.id = uuid.uuid4().hex
+        status = route(findings)
+
+        conn.execute("UPDATE invoices SET vendor_id = ?, status = ? WHERE id = ?",
+                     (invoice.vendor_id, status.value, invoice.id))
+        for f in findings:
+            _insert_row(conn, "findings", f.model_dump(mode="json"))
+        _insert_row(conn, "decisions", {
+            "invoice_id": invoice.id,
+            "from_status": InvoiceStatus.RECEIVED.value,
+            "to_status": status.value,
+            "decided_by": "rules",
+            "rationale": "; ".join(f"{f.rule.value}: {f.message}" for f in findings) or "no findings",
+            "finding_ids_json": json.dumps([f.id for f in findings]),
+        })
 
     return {
         "invoice_id": invoice.id,
@@ -78,7 +160,7 @@ def process_invoice(pdf_path: str | Path) -> dict:
     }
 
 
-def _find_by_sha(sha: str) -> Optional[dict]:
+def find_by_sha(sha: str) -> Optional[dict]:
     with transaction() as conn:
         row = conn.execute("SELECT id, status FROM invoices WHERE file_sha256 = ?", (sha,)).fetchone()
     if row is None:
@@ -86,9 +168,10 @@ def _find_by_sha(sha: str) -> Optional[dict]:
     return {"invoice_id": row["id"], "status": row["status"], "duplicate_upload": True, "findings": []}
 
 
-def _build_invoice(extraction: ExtractionResult, pdf_path: str | Path, sha: str) -> Invoice:
-    """An Invoice from what was extracted; just the file details if extraction failed."""
-    base = {"id": uuid.uuid4().hex, "source_file": str(pdf_path), "file_sha256": sha}
+def _build_invoice(extraction: ExtractionResult, row: sqlite3.Row) -> Invoice:
+    """The registered invoice filled in with what was extracted (if anything)."""
+    base = {"id": row["id"], "source_file": row["source_file"], "file_sha256": row["file_sha256"],
+            "created_at": row["created_at"], "updated_at": datetime.now(timezone.utc)}
     ex = extraction.invoice
     if ex is None:
         return Invoice(**base, invoice_number="")
@@ -113,8 +196,11 @@ def _build_invoice(extraction: ExtractionResult, pdf_path: str | Path, sha: str)
     )
 
 
-def _insert_invoice(conn: sqlite3.Connection, invoice: Invoice) -> None:
-    _insert_row(conn, "invoices", invoice.model_dump(mode="json", exclude={"lines"}))
+def _update_invoice(conn: sqlite3.Connection, invoice: Invoice) -> None:
+    """Fill in the placeholder row's extracted fields and insert its lines."""
+    data = invoice.model_dump(mode="json", exclude={"id", "lines", "created_at", "status"})
+    conn.execute(f"UPDATE invoices SET {', '.join(f'{c} = ?' for c in data)} WHERE id = ?",
+                 [*data.values(), invoice.id])
     for line in invoice.lines:
         _insert_row(conn, "invoice_lines", {"invoice_id": invoice.id, **line.model_dump(mode="json")})
 

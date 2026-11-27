@@ -215,6 +215,9 @@ class Finding(_Base):
     expected_cents: Optional[Cents] = None
     actual_cents: Optional[Cents] = None
     created_at: datetime = Field(default_factory=_utcnow)
+    resolved_at: Optional[datetime] = None
+    resolved_by: Optional[str] = None
+    resolution_note: Optional[str] = None
 
     @property
     def variance_cents(self) -> Optional[Cents]:

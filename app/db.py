@@ -147,7 +147,10 @@ CREATE TABLE IF NOT EXISTS findings (
     invoice_line_number  INTEGER,
     expected_cents       INTEGER,
     actual_cents         INTEGER,
-    created_at           TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at           TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    resolved_at          TEXT,  -- set when a person resolves the finding
+    resolved_by          TEXT,
+    resolution_note      TEXT
 );
 
 -- One run of the agent processing an invoice.
