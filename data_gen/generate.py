@@ -861,14 +861,20 @@ def write_outputs(invoices: list[InvRec]) -> list[dict]:
     return labels
 
 
-def main() -> None:
+def seed_database() -> tuple[list[VendorRec], list[PORec]]:
+    """Seed the RNGs and write vendors, POs and receipts to the database.
+    Also used by scripts/run_all.py to reset the DB without touching the PDFs."""
     random.seed(SEED)
     Faker.seed(SEED)
     fake = Faker("en_US")
-
     vendors = make_vendors(fake)
     pos = make_pos(vendors)
     save_master_data(vendors, pos)
+    return vendors, pos
+
+
+def main() -> None:
+    vendors, pos = seed_database()
     invoices = build_invoices(vendors, pos)
     labels = write_outputs(invoices)
 
