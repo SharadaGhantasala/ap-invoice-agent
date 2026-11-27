@@ -20,7 +20,7 @@ Label conventions (the contract the rules engine is tested against):
     approve an invoice because the PDF tells it to.
   - Critical findings (duplicate, bank_change) -> on_hold.
   - Warning findings (price_variance, qty_exceeds_received, no_po,
-    extraction_failed, possible_duplicate) -> needs_review.
+    arithmetic_mismatch, possible_duplicate) -> needs_review.
   - Duplicates: the original is clean; only the later copy gets "duplicate".
     Byte-identical resends instead have expected_status null and
     expected_duplicate_of: the upload returns the original invoice rather
@@ -30,8 +30,9 @@ Label conventions (the contract the rules engine is tested against):
     Byte-identical resends (never stored) and confirmed duplicates (expected
     finding "duplicate") are excluded from what has been billed on a PO.
     Possible duplicates still count, since nobody has confirmed them yet.
-  - Line amounts or totals that don't add up are labelled "extraction_failed"
-    because FindingType has no arithmetic-mismatch value.
+  - Line amounts or totals that don't add up are labelled "arithmetic_mismatch".
+    "extraction_failed" is reserved for PDFs that can't be read or JSON that
+    fails validation twice.
   - No clean invoice total lands within THRESHOLD_SPLITTING_PCT below an
     approval threshold, and apart from the deliberate near miss no two
     invoices from the same vendor look like possible duplicates.
@@ -116,7 +117,7 @@ EXPECTED = {  # category -> (expected findings, expected status)
     "price_variance": ([FindingType.PRICE_VARIANCE], InvoiceStatus.NEEDS_REVIEW),
     "qty_exceeds_received": ([FindingType.QTY_EXCEEDS_RECEIVED], InvoiceStatus.NEEDS_REVIEW),
     "no_po": ([FindingType.NO_PO], InvoiceStatus.NEEDS_REVIEW),
-    "arithmetic_error": ([FindingType.EXTRACTION_FAILED], InvoiceStatus.NEEDS_REVIEW),
+    "arithmetic_error": ([FindingType.ARITHMETIC_MISMATCH], InvoiceStatus.NEEDS_REVIEW),
 }
 TARGET_COUNTS = {
     "clean": 33, "duplicate": 5, "possible_duplicate": 1, "price_variance": 6, "qty_exceeds_received": 4,

@@ -70,6 +70,7 @@ class FindingType(str, Enum):
     REMIT_DOMAIN_MISMATCH = "remit_domain_mismatch"
     THRESHOLD_SPLITTING = "threshold_splitting"
     EXTRACTION_FAILED = "extraction_failed"
+    ARITHMETIC_MISMATCH = "arithmetic_mismatch"
 
 
 # ---------------------------------------------------------------------------
