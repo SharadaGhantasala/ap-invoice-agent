@@ -21,16 +21,17 @@ DB_PATH = Path(__file__).resolve().parent.parent / "ap.db"
 _NEW_ID = "(lower(hex(randomblob(16))))"
 
 
-def get_connection(db_path: str | Path = DB_PATH) -> sqlite3.Connection:
-    """Open the database with foreign keys on and rows returned as sqlite3.Row."""
-    conn = sqlite3.connect(db_path)
+def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
+    """Open the database with foreign keys on and rows returned as sqlite3.Row.
+    DB_PATH is read at call time so tests can point it at a temp file."""
+    conn = sqlite3.connect(db_path or DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
 @contextmanager
-def transaction(db_path: str | Path = DB_PATH) -> Iterator[sqlite3.Connection]:
+def transaction(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
     """Yield a connection; commit if the block succeeds, roll back if it raises."""
     conn = get_connection(db_path)
     try:
@@ -209,7 +210,7 @@ CREATE TABLE IF NOT EXISTS email_drafts (
 """
 
 
-def init_db(db_path: str | Path = DB_PATH) -> None:
+def init_db(db_path: str | Path | None = None) -> None:
     """Create all tables and indexes if they don't already exist."""
     conn = get_connection(db_path)
     try:

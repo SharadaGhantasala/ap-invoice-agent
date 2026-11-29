@@ -11,11 +11,12 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Response, UploadFile, status
 from pydantic import BaseModel, Field
 
+from app import agent
 from app.db import init_db, transaction
 from app.models import FindingSeverity, FindingType, InvoiceLine, InvoiceStatus
 from app.pipeline import find_by_sha, process_registered_invoice, register_invoice
@@ -82,6 +83,12 @@ class DecisionOut(BaseModel):
     rationale: Optional[str]
     finding_ids: list[str]
     created_at: datetime
+    kind: Literal["proposal", "decision"]  # proposal = suggested by the agent
+
+
+class RunSummary(BaseModel):
+    id: str
+    status: str
 
 
 class InvoiceDetail(BaseModel):
@@ -106,6 +113,60 @@ class InvoiceDetail(BaseModel):
     lines: list[InvoiceLine]
     findings: list[FindingOut]
     decisions: list[DecisionOut]
+    latest_run: Optional[RunSummary]
+
+
+class RunStarted(BaseModel):
+    run_id: str
+    status: str
+
+
+class ToolCallOut(BaseModel):
+    seq: int
+    tool_name: str
+    input: Any
+    output: Any
+    error: Optional[str]
+    latency_ms: Optional[int]
+
+
+class ProposalOut(BaseModel):
+    decision_id: str
+    decision: Literal["approve", "reject", "hold"]
+    proposed_status: InvoiceStatus
+    rationale: Optional[str]
+    finding_ids: list[str]
+    created_at: datetime
+
+
+class EmailDraftOut(BaseModel):
+    id: str
+    to_address: str
+    subject: str
+    body: str
+    status: str
+    created_at: datetime
+
+
+class RunDetail(BaseModel):
+    id: str
+    invoice_id: Optional[str]
+    model: Optional[str]
+    status: str
+    error: Optional[str]
+    steps: int
+    input_tokens: int
+    output_tokens: int
+    started_at: datetime
+    finished_at: Optional[datetime]
+    question: Optional[str]  # set while status is waiting_for_human
+    tool_calls: list[ToolCallOut]
+    proposal: Optional[ProposalOut]
+    email_drafts: list[EmailDraftOut]
+
+
+class AnswerRequest(BaseModel):
+    answer: str = Field(min_length=1)
 
 
 class DecisionRequest(BaseModel):
@@ -209,9 +270,78 @@ def resolve_finding(finding_id: str, body: ResolveRequest):
                                               (finding_id,)).fetchone()))
 
 
+@app.post("/invoices/{invoice_id}/runs", response_model=RunStarted,
+          status_code=status.HTTP_202_ACCEPTED)
+def start_agent_run(invoice_id: str, background_tasks: BackgroundTasks):
+    try:
+        run_id = agent.create_run(invoice_id)
+    except LookupError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Invoice not found")
+    except ValueError as e:  # no findings, or a run is already active
+        raise HTTPException(status.HTTP_409_CONFLICT, str(e))
+    background_tasks.add_task(_continue_run_in_background, run_id)
+    return RunStarted(run_id=run_id, status="running")
+
+
+@app.get("/runs/{run_id}", response_model=RunDetail)
+def get_run(run_id: str):
+    with transaction() as conn:
+        run = conn.execute("SELECT * FROM agent_runs WHERE id = ?", (run_id,)).fetchone()
+        if run is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found")
+        calls = conn.execute("SELECT * FROM tool_calls WHERE run_id = ? ORDER BY seq", (run_id,)).fetchall()
+        proposal = conn.execute("SELECT * FROM decisions WHERE run_id = ? AND decided_by = 'agent' "
+                                "ORDER BY rowid DESC LIMIT 1", (run_id,)).fetchone()
+        drafts = conn.execute("SELECT * FROM email_drafts WHERE run_id = ? ORDER BY rowid",
+                              (run_id,)).fetchall()
+    question = None
+    if run["status"] == "waiting_for_human":
+        pending = [json.loads(c["input_json"]).get("question") for c in calls
+                   if c["tool_name"] == "ask_human" and c["output_json"] is None and c["error"] is None]
+        question = "\n".join(q for q in pending if q) or None
+    return RunDetail(
+        **{k: run[k] for k in RunDetail.model_fields if k in run.keys()},
+        question=question,
+        tool_calls=[ToolCallOut(
+            seq=c["seq"], tool_name=c["tool_name"], error=c["error"], latency_ms=c["latency_ms"],
+            input=json.loads(c["input_json"]) if c["input_json"] else None,
+            output=json.loads(c["output_json"]) if c["output_json"] else None,
+        ) for c in calls],
+        proposal=ProposalOut(
+            decision_id=proposal["id"], decision=STATUS_DECISION[proposal["to_status"]],
+            proposed_status=proposal["to_status"], rationale=proposal["rationale"],
+            finding_ids=json.loads(proposal["finding_ids_json"] or "[]"),
+            created_at=proposal["created_at"],
+        ) if proposal else None,
+        email_drafts=[EmailDraftOut(**dict(d)) for d in drafts],
+    )
+
+
+@app.post("/runs/{run_id}/answer", response_model=RunStarted, status_code=status.HTTP_202_ACCEPTED)
+def answer_run(run_id: str, body: AnswerRequest, background_tasks: BackgroundTasks):
+    try:
+        agent.answer_run(run_id, body.answer)
+    except LookupError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found")
+    except ValueError as e:  # not waiting_for_human
+        raise HTTPException(status.HTTP_409_CONFLICT, str(e))
+    background_tasks.add_task(_continue_run_in_background, run_id)
+    return RunStarted(run_id=run_id, status="running")
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+STATUS_DECISION = {status_.value: word for word, status_ in DECISION_STATUS.items()}
+
+
+def _continue_run_in_background(run_id: str) -> None:
+    try:
+        agent.continue_run(run_id)
+    except Exception:  # the run is already marked failed; just log it
+        log.exception("Agent run %s failed", run_id)
+
 
 
 def _process_in_background(invoice_id: str) -> None:
@@ -231,10 +361,14 @@ def _load_detail(conn, invoice_id: str) -> InvoiceDetail:
                             (invoice_id,)).fetchall()
     decisions = conn.execute("SELECT * FROM decisions WHERE invoice_id = ? ORDER BY created_at, rowid",
                              (invoice_id,)).fetchall()
+    latest_run = conn.execute("SELECT id, status FROM agent_runs WHERE invoice_id = ? "
+                              "ORDER BY rowid DESC LIMIT 1", (invoice_id,)).fetchone()
     return InvoiceDetail(
         **{k: row[k] for k in InvoiceDetail.model_fields if k in row.keys()},
         lines=[InvoiceLine(**dict(l)) for l in lines],
         findings=[FindingOut(**dict(f)) for f in findings],
-        decisions=[DecisionOut(**dict(d), finding_ids=json.loads(d["finding_ids_json"] or "[]"))
+        decisions=[DecisionOut(**dict(d), finding_ids=json.loads(d["finding_ids_json"] or "[]"),
+                               kind="proposal" if d["decided_by"] == "agent" else "decision")
                    for d in decisions],
+        latest_run=RunSummary(**dict(latest_run)) if latest_run else None,
     )
