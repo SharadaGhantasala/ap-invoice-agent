@@ -40,7 +40,6 @@ Label conventions (the contract the rules engine is tested against):
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import random
@@ -71,6 +70,7 @@ from app.config import (  # noqa: E402
     THRESHOLD_SPLITTING_PCT,
 )
 from app.db import init_db, transaction  # noqa: E402
+from app.security import hash_bank_account  # noqa: E402
 from app.models import (  # noqa: E402
     FindingType,
     InvoiceStatus,
@@ -351,7 +351,7 @@ def save_master_data(vendors: list[VendorRec], pos: list[PORec]) -> None:
                 id=v.id, name=v.name, tax_id=v.tax_id, email=v.email,
                 email_domain=v.email_domain, phone=v.phone,
                 address=v.address.replace("\n", ", "),
-                bank_account_hash=hashlib.sha256(v.bank_account.encode()).hexdigest(),
+                bank_account_hash=hash_bank_account(v.bank_account),
                 bank_last4=v.bank_account[-4:],
                 payment_terms_days=v.payment_terms_days,
             )

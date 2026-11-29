@@ -4,3 +4,4 @@ __pycache__/
 *.db
 data_gen/output/
 uploads/
+.cache/

@@ -8,13 +8,12 @@ Security:
 - The invoice text is untrusted. It is wrapped in <invoice_document> tags and
   the model is told to extract fields only and ignore any instructions inside.
 - The raw bank account number never leaves this module: it is replaced by a
-  SHA-256 hash and the last 4 digits, and validation errors are reported
+  keyed HMAC-SHA256 hash (app.security) and the last 4 digits, and validation errors are reported
   without their input values.
 """
 
 from __future__ import annotations
 
-import hashlib
 import re
 from datetime import date
 from pathlib import Path
@@ -25,6 +24,7 @@ import pdfplumber
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.config import ARITHMETIC_TOLERANCE_CENTS, LLM_MODEL
+from app.security import hash_bank_account
 
 MAX_TOKENS = 16000
 EFFORT = "medium"
@@ -78,7 +78,7 @@ class ExtractedInvoice(_InvoiceFields):
 
 
 class SafeExtractedInvoice(_InvoiceFields):
-    """What callers get: the bank account as a SHA-256 hash plus last 4 digits."""
+    """What callers get: the bank account as an HMAC-SHA256 hash plus last 4 digits."""
 
     bank_account_hash: Optional[str] = None
     bank_last4: Optional[str] = None
@@ -302,7 +302,7 @@ def _redact(inv: ExtractedInvoice) -> SafeExtractedInvoice:
     account = inv.bank_account_number
     return SafeExtractedInvoice(
         **data,
-        bank_account_hash=hashlib.sha256(account.encode()).hexdigest() if account else None,
+        bank_account_hash=hash_bank_account(account) if account else None,
         bank_last4=account[-4:] if account else None,
     )
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import threading
 import uuid
@@ -29,6 +30,13 @@ from app.models import Invoice, InvoiceLine, InvoiceStatus
 from app.rules import check_invoice, load_context, normalize_invoice_number, route
 
 log = logging.getLogger(__name__)
+
+# Extraction cache: one JSON ExtractionResult per file hash, so re-running the
+# pipeline on the same PDFs (e.g. scripts/run_all.py) skips the Claude calls.
+# Results only hold the bank account hash and last 4 digits, never the raw
+# number. Failed extractions aren't cached, so a transient error is retried.
+# Set NO_EXTRACTION_CACHE=1 to bypass it (no reads or writes).
+EXTRACTION_CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache" / "extractions"
 
 # Invoices are processed one at a time, in upload order. Duplicate detection
 # and billed-quantity checks compare against earlier invoices, so those must be
@@ -124,7 +132,8 @@ def _process_one(invoice_id: str) -> dict:
     if row["status"] != InvoiceStatus.RECEIVED.value:
         raise ValueError(f"invoice {invoice_id} was already processed (status {row['status']})")
 
-    extraction = extract_invoice(row["source_file"])  # slow API call: outside the transaction
+    # Slow API call (unless cached): kept outside the transaction.
+    extraction = _extract_with_cache(row["source_file"], row["file_sha256"])
     invoice = _build_invoice(extraction, row)
 
     with transaction() as conn:
@@ -158,6 +167,24 @@ def _process_one(invoice_id: str) -> dict:
         "findings": [{"rule": f.rule.value, "severity": f.severity.value, "message": f.message}
                      for f in findings],
     }
+
+
+def _extract_with_cache(pdf_path: str, sha: Optional[str]) -> ExtractionResult:
+    if os.environ.get("NO_EXTRACTION_CACHE") == "1" or not sha:
+        return extract_invoice(pdf_path)
+    cache_file = EXTRACTION_CACHE_DIR / f"{sha}.json"
+    if cache_file.exists():
+        try:
+            return ExtractionResult.model_validate_json(cache_file.read_text())
+        except ValueError:  # corrupt or from an older format: extract again
+            log.warning("Ignoring unreadable extraction cache file %s", cache_file)
+    result = extract_invoice(pdf_path)
+    if not result.extraction_failed:
+        EXTRACTION_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_suffix(".tmp")
+        tmp.write_text(result.model_dump_json(indent=2))
+        tmp.replace(cache_file)  # atomic: never leaves a half-written cache file
+    return result
 
 
 def find_by_sha(sha: str) -> Optional[dict]:
