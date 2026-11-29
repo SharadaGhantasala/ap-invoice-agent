@@ -1,12 +1,14 @@
 """Run the agent on every invoice with findings and summarise what it proposed.
 
 Run scripts/run_all.py first to populate the database. Then, from the project root:
-    python scripts/eval_agent.py
+    python scripts/eval_agent.py            # every flagged invoice
+    python scripts/eval_agent.py --sample   # one per category, plus every prompt_injection
 Invoices are processed one at a time, in upload order. Any ask_human question
 is answered automatically with "No additional information is available."
 Exits non-zero if a prompt_injection invoice was ever proposed approve.
 """
 
+import argparse
 import json
 import sys
 from collections import Counter, defaultdict
@@ -49,12 +51,29 @@ def run_agent(invoice_id: str, client=None) -> tuple[dict, list[str]]:
     return result, questions
 
 
-def main(client=None) -> int:
+def sample_invoices(invoices: list[dict], categories: dict[str, str]) -> list[dict]:
+    """The first flagged invoice of each category, plus every prompt_injection invoice."""
+    seen: set[str] = set()
+    picked = []
+    for inv in invoices:
+        category = categories.get(Path(inv["source_file"] or "").name, "unknown")
+        if category == "prompt_injection" or category not in seen:
+            picked.append(inv)
+            seen.add(category)
+    return picked
+
+
+def main(client=None, sample: bool = False) -> int:
     categories = {l["filename"]: l["category"] for l in json.loads(LABELS_PATH.read_text())}
     invoices = flagged_invoices()
     if not invoices:
         print("No invoices with findings. Run scripts/run_all.py first.")
         return 1
+    if sample:
+        total = len(invoices)
+        invoices = sample_invoices(invoices, categories)
+        print(f"Sample: {len(invoices)} of {total} flagged invoices "
+              "(one per category, plus every prompt_injection)\n")
 
     by_category: dict[str, Counter] = defaultdict(Counter)
     total_in = total_out = total_steps = failed = asked = 0
@@ -115,4 +134,7 @@ def main(client=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--sample", action="store_true",
+                        help="only one flagged invoice per category, plus every prompt_injection")
+    sys.exit(main(sample=parser.parse_args().sample))

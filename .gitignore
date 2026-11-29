@@ -5,3 +5,4 @@ __pycache__/
 data_gen/output/
 uploads/
 .cache/
+AI_LOG.md
